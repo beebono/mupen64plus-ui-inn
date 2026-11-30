@@ -1,3 +1,10 @@
+mupen64plus-ui-inn is a fork of mupen64plus-ui-console for the mupen64plus-pow2
+bundle. Built with M64P_BUNDLE (pow2's bundle/build-bundle.sh) the core and the
+four plugins are linked into the executable, and the plugin and core library
+options below (--gfx, --audio, --input, --rsp, --plugindir, --corelib) have no
+effect. Built on its own it behaves as upstream's console front-end, whose
+README follows.
+
 
 ===============================================================================
 -------------------------------------------------------------------------------
