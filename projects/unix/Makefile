@@ -284,6 +284,7 @@ SOURCE = \
 	$(SRCDIR)/core_interface.c \
 	$(SRCDIR)/debugger.c \
 	$(SRCDIR)/main.c \
+	$(SRCDIR)/netplay_server.c \
 	$(SRCDIR)/plugin.c
 
 ifeq ($(OS), MINGW)

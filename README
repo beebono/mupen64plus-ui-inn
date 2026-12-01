@@ -5,6 +5,19 @@ options below (--gfx, --audio, --input, --rsp, --plugindir, --corelib) have no
 effect. Built on its own it behaves as upstream's console front-end, whose
 README follows.
 
+Netplay (the core's netplay, with the core fork's protocol): --netplay-host runs
+the relay server in this process (src/netplay_server.c, TCP and UDP on
+--netplay-port, default 45000) and plays as player 1; --netplay-join (addr)
+connects to a host and plays as the first free player from 2. The host waits
+--netplay-wait seconds (default 60) for --netplay-players (default 2) before
+the game starts, a client keeps trying to connect that long. --netplay-delay
+(default 2, at least 1) is the input delay in frames. Netplay connects after
+the ROM is opened and before the plugins are attached, so they see it when
+they read their options; the plugins' development environment variables
+(ARMLET_*, HLE_*, F3D*, S2_*, PRSP_*, FOIR_*) are cleared for the session.
+Exit code 15: netplay could not start (connection, no free player, a
+different ROM or build than player 1's).
+
 
 ===============================================================================
 -------------------------------------------------------------------------------
@@ -60,6 +73,12 @@ Parameters:
     --core-compare-recv    : use the Core Comparison debugging feature, in data receiving mode
     --nosaveoptions        : do not save the given command-line options in configuration file
     --pif (filepath)       : use a binary PIF ROM (filepath) instead of HLE PIF
+    --netplay-host         : host a netplay session: run the relay server here and play as player 1
+    --netplay-join (addr)  : join the netplay session hosted at (addr), as the first free player from 2
+    --netplay-port (port)  : netplay TCP and UDP port (default 45000)
+    --netplay-players (n)  : host: players to wait for before the game starts (1-4, default 2)
+    --netplay-delay (n)    : host: input delay in frames (1-30, default 2)
+    --netplay-wait (s)     : host: longest wait for the players; join: how long to keep trying to connect (default 60)
     --verbose              : print lots of information
     --help                 : see this help message
 

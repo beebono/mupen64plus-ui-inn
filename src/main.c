@@ -29,6 +29,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <time.h>
+#ifndef WIN32
+#include <unistd.h>
+#endif
 
 #include <SDL.h>
 #include <SDL_main.h>
@@ -40,6 +45,7 @@
 #include "debugger.h"
 #include "m64p_types.h"
 #include "main.h"
+#include "netplay_server.h"
 #include "osal_preproc.h"
 #include "osal_files.h"
 #include "plugin.h"
@@ -82,6 +88,18 @@ static int   l_TestShotIdx = 0;          // index of next screenshot frame in li
 static int   l_SaveOptions = 1;          // save command-line options in configuration file (enabled by default)
 static int   l_CoreCompareMode = 0;      // 0 = disable, 1 = send, 2 = receive
 static int   l_LaunchDebugger = 0;
+
+/* netplay (the core's, src/main/netplay.c; the host runs the relay server, netplay_server.c) */
+#define NETPLAY_DEFAULT_PORT 45000
+#define NETPLAY_EXPECTED_CORE_VERSION 0x504F0001   /* the core fork's protocol (88-byte settings) */
+#define NETPLAY_API_VERSION_UI 0x010001
+static int         l_NetplayMode = 0;              /* 0 off, 1 host, 2 join */
+static const char *l_NetplayAddr = NULL;
+static int         l_NetplayPort = NETPLAY_DEFAULT_PORT;
+static int         l_NetplayPlayers = 2;
+static int         l_NetplayDelay = 2;
+static int         l_NetplayWait = 60;             /* seconds: the host waits this long for the players, a client keeps trying to connect */
+static int         l_NetplayOn = 0;
 
 static eCheatMode l_CheatMode = CHEAT_DISABLE;
 static char      *l_CheatNumList = NULL;
@@ -391,6 +409,12 @@ static void printUsage(const char *progname)
            "    --core-compare-recv    : use the Core Comparison debugging feature, in data receiving mode\n"
            "    --nosaveoptions        : do not save the given command-line options in configuration file\n"
            "    --pif (filepath)       : use a binary PIF ROM (filepath) instead of HLE PIF\n"
+           "    --netplay-host         : host a netplay session: run the relay server here and play as player 1\n"
+           "    --netplay-join (addr)  : join the netplay session hosted at (addr), as the first free player from 2\n"
+           "    --netplay-port (port)  : netplay TCP and UDP port (default 45000)\n"
+           "    --netplay-players (n)  : host: players to wait for before the game starts (1-4, default 2)\n"
+           "    --netplay-delay (n)    : host: input delay in frames (1-30, default 2)\n"
+           "    --netplay-wait (s)     : host: longest wait for the players; join: how long to keep trying to connect (default 60)\n"
            "    --verbose              : print lots of information\n"
            "    --help                 : see this help message\n\n"
            "(plugin-spec):\n"
@@ -760,6 +784,36 @@ static m64p_error ParseCommandLineMain(int argc, const char **argv)
             }
             i++;
         }
+        else if (strcmp(argv[i], "--netplay-host") == 0)
+        {
+            l_NetplayMode = 1;
+        }
+        else if (strcmp(argv[i], "--netplay-join") == 0 && ArgsLeft >= 1)
+        {
+            l_NetplayMode = 2;
+            l_NetplayAddr = argv[i+1];
+            i++;
+        }
+        else if (strcmp(argv[i], "--netplay-port") == 0 && ArgsLeft >= 1)
+        {
+            l_NetplayPort = atoi(argv[i+1]);
+            i++;
+        }
+        else if (strcmp(argv[i], "--netplay-players") == 0 && ArgsLeft >= 1)
+        {
+            l_NetplayPlayers = atoi(argv[i+1]);
+            i++;
+        }
+        else if (strcmp(argv[i], "--netplay-delay") == 0 && ArgsLeft >= 1)
+        {
+            l_NetplayDelay = atoi(argv[i+1]);
+            i++;
+        }
+        else if (strcmp(argv[i], "--netplay-wait") == 0 && ArgsLeft >= 1)
+        {
+            l_NetplayWait = atoi(argv[i+1]);
+            i++;
+        }
         else if (ArgsLeft == 0)
         {
             /* this is the last arg, it should be a ROM filename */
@@ -893,6 +947,113 @@ static m64p_media_loader l_media_loader =
 
 
 /*********************************************************************************************************
+* netplay
+*/
+
+/* The plugins' development variables change what they emulate (arMLEt's HLE_* / F3D* switches, foir's FOIR_* knobs and
+ * barrier skips): a netplay session runs without them, so every player emulates the same thing. */
+static void netplay_clear_dev_env(void)
+{
+#ifndef WIN32
+    static const char *prefixes[] = { "ARMLET_", "HLE_", "F3D", "S2_", "PRSP_", "FOIR_", NULL };
+    extern char **environ;
+    char name[256];
+    int again = 1;
+    while (again)
+    {
+        char **e;
+        again = 0;
+        for (e = environ; e != NULL && *e != NULL; e++)
+        {
+            const char *eq = strchr(*e, '=');
+            size_t n = eq ? (size_t)(eq - *e) : strlen(*e);
+            int k;
+            if (n == 0 || n >= sizeof(name))
+                continue;
+            for (k = 0; prefixes[k] != NULL; k++)
+                if (strncmp(*e, prefixes[k], strlen(prefixes[k])) == 0)
+                    break;
+            if (prefixes[k] == NULL)
+                continue;
+            memcpy(name, *e, n);
+            name[n] = 0;
+            DebugMessage(M64MSG_INFO, "netplay: ignoring %s", name);
+            unsetenv(name);
+            again = 1;                       /* environ changed under us: start over */
+            break;
+        }
+    }
+#endif
+}
+
+/* after M64CMD_ROM_OPEN, before the plugins are attached (they read whether netplay is on as they start) */
+static int netplay_connect(void)
+{
+    unsigned int version = 0;
+    const char *addr = l_NetplayMode == 1 ? "127.0.0.1" : l_NetplayAddr;
+    uint32_t deadline;
+
+    if ((*CoreDoCommand)(M64CMD_NETPLAY_GET_VERSION, NETPLAY_API_VERSION_UI, &version) != M64ERR_SUCCESS ||
+        version != NETPLAY_EXPECTED_CORE_VERSION)
+    {
+        DebugMessage(M64MSG_ERROR, "netplay: the core speaks protocol %#x, this front-end needs %#x", version, NETPLAY_EXPECTED_CORE_VERSION);
+        return -1;
+    }
+    if (l_NetplayMode == 1)
+    {
+        struct netplay_server_cfg sc;
+        sc.port = l_NetplayPort;
+        sc.players = l_NetplayPlayers;
+        sc.delay = l_NetplayDelay;
+        sc.wait_ms = (l_NetplayWait > 0 ? l_NetplayWait : 60) * 1000;
+        if (netplay_server_start(&sc) != 0)
+            return -1;
+    }
+    deadline = SDL_GetTicks() + (uint32_t)(l_NetplayMode == 1 ? 5 : (l_NetplayWait > 0 ? l_NetplayWait : 60)) * 1000u;
+    for (;;)
+    {
+        m64p_error r = (*CoreDoCommand)(M64CMD_NETPLAY_INIT, l_NetplayPort, (void *) addr);
+        if (r == M64ERR_SUCCESS)
+            break;
+        if (r == M64ERR_UNSUPPORTED || r == M64ERR_INPUT_INVALID || (int32_t)(SDL_GetTicks() - deadline) >= 0)
+        {
+            DebugMessage(M64MSG_ERROR, "netplay: could not connect to %s:%d (%d)", addr, l_NetplayPort, (int) r);
+            netplay_server_stop();
+            return -1;
+        }
+        SDL_Delay(500);
+    }
+    l_NetplayOn = 1;
+    DebugMessage(M64MSG_INFO, "netplay: connected to %s:%d", addr, l_NetplayPort);
+    return 0;
+}
+
+/* after the plugins are attached (the core registers the input plugin's controller 1 as the player) */
+static int netplay_register(void)
+{
+    uint32_t reg_id = (uint32_t) time(NULL) * 2654435761u ^ (uint32_t) getpid() << 8 ^ SDL_GetTicks();
+    int p;
+    if (reg_id == 0)
+        reg_id = 1;
+    for (p = l_NetplayMode == 1 ? 1 : 2; p <= (l_NetplayMode == 1 ? 1 : 4); p++)
+        if ((*CoreDoCommand)(M64CMD_NETPLAY_CONTROL_PLAYER, p, &reg_id) == M64ERR_SUCCESS)
+        {
+            DebugMessage(M64MSG_INFO, "netplay: playing as player %d", p);
+            return 0;
+        }
+    DebugMessage(M64MSG_ERROR, "netplay: no free player (the session may have started already)");
+    return -1;
+}
+
+static void netplay_end(void)
+{
+    if (l_NetplayOn)
+        (*CoreDoCommand)(M64CMD_NETPLAY_CLOSE, 0, NULL);
+    l_NetplayOn = 0;
+    netplay_server_stop();
+}
+
+/*********************************************************************************************************
 * main function
 */
 
@@ -916,6 +1077,7 @@ __attribute__ ((visibility("default")))
 int main(int argc, char *argv[])
 {
     int i;
+    int exit_code = 0;
 
     printf(" __  __                         __   _  _   ____  _             \n");  
     printf("|  \\/  |_   _ _ __   ___ _ __  / /_ | || | |  _ \\| |_   _ ___ \n");
@@ -1037,6 +1199,19 @@ int main(int argc, char *argv[])
     }
     free(ROM_buffer); /* the core copies the ROM image, so we can release this buffer immediately */
 
+    /* netplay: connect before the plugins start, so they see it when they read their options */
+    if (l_NetplayMode != 0)
+    {
+        netplay_clear_dev_env();
+        if (netplay_connect() != 0)
+        {
+            (*CoreDoCommand)(M64CMD_ROM_CLOSE, 0, NULL);
+            (*CoreShutdown)();
+            DetachCoreLib();
+            return 15;
+        }
+    }
+
     /* handle the cheat codes */
     CheatStart(l_CheatMode, l_CheatNumList);
     if (l_CheatMode == CHEAT_SHOW_LIST)
@@ -1079,6 +1254,15 @@ int main(int argc, char *argv[])
             DetachCoreLib();
             return 13;
         }
+    }
+
+    if (l_NetplayOn && netplay_register() != 0)
+    {
+        netplay_end();
+        (*CoreDoCommand)(M64CMD_ROM_CLOSE, 0, NULL);
+        (*CoreShutdown)();
+        DetachCoreLib();
+        return 15;
     }
 
     /* set up Frame Callback if --testshots is enabled */
@@ -1136,7 +1320,15 @@ int main(int argc, char *argv[])
         (*ConfigSaveFile)();
 
     /* run the game */
-    (*CoreDoCommand)(M64CMD_EXECUTE, 0, NULL);
+    {
+        m64p_error er = (*CoreDoCommand)(M64CMD_EXECUTE, 0, NULL);
+        if (l_NetplayOn && er != M64ERR_SUCCESS)
+        {
+            DebugMessage(M64MSG_ERROR, "netplay: the game did not start (%d): see the messages above", (int) er);
+            exit_code = 15;
+        }
+    }
+    netplay_end();
 
     /* detach plugins from core and unload them */
     for (i = 0; i < 4; i++)
@@ -1158,6 +1350,6 @@ int main(int argc, char *argv[])
     if (l_TestShotList != NULL)
         free(l_TestShotList);
 
-    return 0;
+    return exit_code;
 }
 
